@@ -9,26 +9,23 @@ import android.media.projection.*
 import android.os.*
 import android.view.*
 import androidx.core.app.NotificationCompat
-import org.tensorflow.lite.Interpreter
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 
 class OverlayService : Service() {
     private lateinit var projection: MediaProjection
     private lateinit var overlay: WindowManager
     private lateinit var view: BoxView
-    private lateinit var interp: Interpreter
     private var imageReader: ImageReader? = null
 
     private val CH = "phantom_wh"
     private val NOTIF = 42
-    private val INPUT = 320
-    private val THRESH = 0.45f
+    private val RED_MIN = 140      // R канал минимум
+    private val GREEN_MAX = 100    // G максимум
+    private val BLUE_MAX = 100     // B максимум
+    private val MIN_AREA = 400     // минимальная площадь пятна в пикселях
 
     override fun onCreate() {
         super.onCreate()
         overlay = getSystemService(WindowManager::class.java)
-        interp = Interpreter(loadModel("standoff2_enemy.tflite"))
         startForeground(NOTIF, buildNotif())
     }
 
@@ -78,30 +75,42 @@ class OverlayService : Service() {
         val plane = img.planes[0]
         val bmp = Bitmap.createBitmap(img.width, img.height, Bitmap.Config.ARGB_8888)
         bmp.copyPixelsFromBuffer(plane.buffer)
-        val scaled = Bitmap.createScaledBitmap(bmp, INPUT, INPUT, true)
-        val buf = ByteBuffer.allocateDirect(INPUT * INPUT * 3).order(ByteOrder.nativeOrder())
-        val px = IntArray(INPUT * INPUT)
-        scaled.getPixels(px, 0, INPUT, 0, 0, INPUT, INPUT)
-        for (p in px) {
-            buf.put((p shr 16 and 0xFF).toByte())
-            buf.put((p shr 8 and 0xFF).toByte())
-            buf.put((p and 0xFF).toByte())
-        }
-        buf.rewind()
-        val out = Array(1) { Array(20) { FloatArray(5) } }
-        interp.run(buf, out)
-        val boxes = out[0].filter { it[4] > THRESH }.map {
-            val sx = img.width.toFloat() / INPUT
-            val sy = img.height.toFloat() / INPUT
-            RectF(it[0] * sx, it[1] * sy, it[2] * sx, it[3] * sy)
-        }
-        view.update(boxes)
-    }
 
-    private fun loadModel(name: String): ByteBuffer {
-        val bytes = assets.open(name).use { it.readBytes() }
-        return ByteBuffer.allocateDirect(bytes.size).order(ByteOrder.nativeOrder()).apply {
-            put(bytes); rewind()
+        // downsample для скорости: 1/4 размера
+        val w = bmp.width / 4
+        val h = bmp.height / 4
+        val small = Bitmap.createScaledBitmap(bmp, w, h, true)
+
+        val px = IntArray(w * h)
+        small.getPixels(px, 0, w, 0, 0, w, h)
+
+        // ищем красные пиксели, собираем bounding box
+        var minX = w; var minY = h; var maxX = 0; var maxY = 0
+        var count = 0
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val p = px[y * w + x]
+                val r = (p shr 16) and 0xFF
+                val g = (p shr 8) and 0xFF
+                val b = p and 0xFF
+                if (r > RED_MIN && g < GREEN_MAX && b < BLUE_MAX) {
+                    if (x < minX) minX = x
+                    if (x > maxX) maxX = x
+                    if (y < minY) minY = y
+                    if (y > maxY) maxY = y
+                    count++
+                }
+            }
+        }
+
+        if (count > MIN_AREA) {
+            val scale = 4f
+            view.update(listOf(RectF(
+                minX * scale, minY * scale,
+                maxX * scale, maxY * scale
+            )))
+        } else {
+            view.update(emptyList())
         }
     }
 
