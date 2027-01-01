@@ -19,10 +19,16 @@ class OverlayService : Service() {
 
     private val CH = "phantom_wh"
     private val NOTIF = 42
-    private val RED_MIN = 100
-    private val GREEN_MAX = 140
-    private val BLUE_MAX = 140
-    private val MIN_AREA = 400
+
+    private val RED_MIN = 170
+    private val GREEN_MAX = 90
+    private val BLUE_MAX = 90
+    private val MIN_AREA = 800
+    private val MIN_W = 15
+    private val MIN_H = 30
+
+    private val CROSS_HALF = 35
+    private val CROSS_MIN_PIXELS = 25
 
     override fun onCreate() {
         super.onCreate()
@@ -74,7 +80,7 @@ class OverlayService : Service() {
 
     private fun detectAndDraw(img: android.media.Image) {
         val now = System.currentTimeMillis()
-        if (now - lastFrame < 120) return
+        if (now - lastFrame < 60) return
         lastFrame = now
 
         val plane = img.planes[0]
@@ -85,35 +91,81 @@ class OverlayService : Service() {
         val h = img.height
 
         val step = 4
-        var minX = w; var minY = h; var maxX = 0; var maxY = 0
-        var count = 0
+        val gw = w / step
+        val gh = h / step
+        val mask = BooleanArray(gw * gh)
 
-        for (y in 0 until h step step) {
-            val row = y * rowStride
-            for (x in 0 until w step step) {
-                val i = row + x * pixelStride
+        for (y in 0 until gh) {
+            val row = y * step * rowStride
+            for (x in 0 until gw) {
+                val i = row + x * step * pixelStride
                 if (i + 2 >= buf.capacity()) continue
                 val r = buf.get(i).toInt() and 0xFF
                 val g = buf.get(i + 1).toInt() and 0xFF
                 val b = buf.get(i + 2).toInt() and 0xFF
                 if (r > RED_MIN && g < GREEN_MAX && b < BLUE_MAX) {
-                    if (x < minX) minX = x
-                    if (x > maxX) maxX = x
-                    if (y < minY) minY = y
-                    if (y > maxY) maxY = y
-                    count++
+                    mask[y * gw + x] = true
                 }
             }
         }
 
-        if (count > MIN_AREA / (step * step)) {
-            view.update(listOf(RectF(
-                minX.toFloat(), minY.toFloat(),
-                maxX.toFloat(), maxY.toFloat()
-            )))
-        } else {
-            view.update(emptyList())
+        val cx = gw / 2
+        val cy = gh / 2
+        val half = CROSS_HALF / step
+        var centerRed = 0
+        for (y in (cy - half)..(cy + half)) {
+            for (x in (cx - half)..(cx + half)) {
+                if (y in 0 until gh && x in 0 until gw && mask[y * gw + x]) centerRed++
+            }
         }
+        if (centerRed >= CROSS_MIN_PIXELS) {
+            TriggerBridge.fire()
+        }
+
+        val visited = BooleanArray(gw * gh)
+        val boxes = ArrayList<RectF>()
+        val stack = ArrayList<Int>()
+
+        for (idx in mask.indices) {
+            if (!mask[idx] || visited[idx]) continue
+            stack.clear()
+            stack.add(idx)
+            visited[idx] = true
+
+            var minX = gw; var minY = gh; var maxX = 0; var maxY = 0
+            var area = 0
+
+            while (stack.isNotEmpty()) {
+                val cur = stack.removeAt(stack.size - 1)
+                val x = cur % gw
+                val y = cur / gw
+                area++
+                if (x < minX) minX = x
+                if (x > maxX) maxX = x
+                if (y < minY) minY = y
+                if (y > maxY) maxY = y
+
+                if (x > 0 && mask[cur - 1] && !visited[cur - 1]) { visited[cur - 1] = true; stack.add(cur - 1) }
+                if (x < gw - 1 && mask[cur + 1] && !visited[cur + 1]) { visited[cur + 1] = true; stack.add(cur + 1) }
+                if (y > 0 && mask[cur - gw] && !visited[cur - gw]) { visited[cur - gw] = true; stack.add(cur - gw) }
+                if (y < gh - 1 && mask[cur + gw] && !visited[cur + gw]) { visited[cur + gw] = true; stack.add(cur + gw) }
+            }
+
+            val realArea = area * step * step
+            val realW = (maxX - minX) * step
+            val realH = (maxY - minY) * step
+
+            if (realArea >= MIN_AREA && realW >= MIN_W && realH >= MIN_H) {
+                boxes.add(RectF(
+                    minX * step.toFloat(),
+                    minY * step.toFloat(),
+                    maxX * step.toFloat(),
+                    maxY * step.toFloat()
+                ))
+            }
+        }
+
+        view.update(boxes)
     }
 
     private fun buildNotif(): Notification {
