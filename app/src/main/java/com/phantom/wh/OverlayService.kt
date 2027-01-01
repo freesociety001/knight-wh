@@ -15,13 +15,14 @@ class OverlayService : Service() {
     private lateinit var overlay: WindowManager
     private lateinit var view: BoxView
     private var imageReader: ImageReader? = null
+    private var lastFrame = 0L
 
     private val CH = "phantom_wh"
     private val NOTIF = 42
-    private val RED_MIN = 140      // R канал минимум
-    private val GREEN_MAX = 100    // G максимум
-    private val BLUE_MAX = 100     // B максимум
-    private val MIN_AREA = 400     // минимальная площадь пятна в пикселях
+    private val RED_MIN = 100
+    private val GREEN_MAX = 140
+    private val BLUE_MAX = 140
+    private val MIN_AREA = 400
 
     override fun onCreate() {
         super.onCreate()
@@ -72,27 +73,29 @@ class OverlayService : Service() {
     }
 
     private fun detectAndDraw(img: android.media.Image) {
+        val now = System.currentTimeMillis()
+        if (now - lastFrame < 120) return
+        lastFrame = now
+
         val plane = img.planes[0]
-        val bmp = Bitmap.createBitmap(img.width, img.height, Bitmap.Config.ARGB_8888)
-        bmp.copyPixelsFromBuffer(plane.buffer)
+        val rowStride = plane.rowStride
+        val pixelStride = plane.pixelStride
+        val buf = plane.buffer
+        val w = img.width
+        val h = img.height
 
-        // downsample для скорости: 1/4 размера
-        val w = bmp.width / 4
-        val h = bmp.height / 4
-        val small = Bitmap.createScaledBitmap(bmp, w, h, true)
-
-        val px = IntArray(w * h)
-        small.getPixels(px, 0, w, 0, 0, w, h)
-
-        // ищем красные пиксели, собираем bounding box
+        val step = 4
         var minX = w; var minY = h; var maxX = 0; var maxY = 0
         var count = 0
-        for (y in 0 until h) {
-            for (x in 0 until w) {
-                val p = px[y * w + x]
-                val r = (p shr 16) and 0xFF
-                val g = (p shr 8) and 0xFF
-                val b = p and 0xFF
+
+        for (y in 0 until h step step) {
+            val row = y * rowStride
+            for (x in 0 until w step step) {
+                val i = row + x * pixelStride
+                if (i + 2 >= buf.capacity()) continue
+                val r = buf.get(i).toInt() and 0xFF
+                val g = buf.get(i + 1).toInt() and 0xFF
+                val b = buf.get(i + 2).toInt() and 0xFF
                 if (r > RED_MIN && g < GREEN_MAX && b < BLUE_MAX) {
                     if (x < minX) minX = x
                     if (x > maxX) maxX = x
@@ -103,11 +106,10 @@ class OverlayService : Service() {
             }
         }
 
-        if (count > MIN_AREA) {
-            val scale = 4f
+        if (count > MIN_AREA / (step * step)) {
             view.update(listOf(RectF(
-                minX * scale, minY * scale,
-                maxX * scale, maxY * scale
+                minX.toFloat(), minY.toFloat(),
+                maxX.toFloat(), maxY.toFloat()
             )))
         } else {
             view.update(emptyList())
